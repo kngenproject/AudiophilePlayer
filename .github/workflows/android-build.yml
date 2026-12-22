@@ -33,7 +33,7 @@ jobs:
         run: |
           rm -f local.properties
           if [ -f gradle.properties ]; then
-            sed -i '/android\.aapt2FromMavenOverride/d' gradle.properties
+            sed -i '/aapt2FromMavenOverride/d' gradle.properties
           fi
 
       - name: Setup Gradle
