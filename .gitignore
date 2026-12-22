@@ -1,1 +1,7 @@
 local.properties
+*.jks
+*.keystore
+.gradle/
+build/
+app/build/
+.idea/

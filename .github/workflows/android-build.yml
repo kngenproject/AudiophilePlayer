@@ -1,4 +1,4 @@
-name: AudiophilePlayer Android Build
+name: AudiophilePlayer Android Build & Release
 
 on:
   push:
@@ -6,11 +6,11 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  build:
-    name: Build APK
+  build-and-release:
+    name: Build APK & Publish Release
     runs-on: ubuntu-latest
 
     steps:
@@ -36,18 +36,77 @@ jobs:
             sed -i '/aapt2FromMavenOverride/d' gradle.properties
           fi
 
+      - name: Read Version and Extract Release Notes
+        id: meta
+        run: |
+          APP_VER=$(grep -E '^[0-9]+\.[0-9]+\.[0-9]+' VERSION | head -n 1 | tr -d '\r ')
+          if [ -z "$APP_VER" ]; then APP_VER="1.1.0"; fi
+          echo "version=$APP_VER" >> "$GITHUB_OUTPUT"
+          echo "tag=v$APP_VER" >> "$GITHUB_OUTPUT"
+
+          python3 - << 'PY'
+          import pathlib, re
+          ver = pathlib.Path("VERSION").read_text().splitlines()[0].strip()
+          notes = ""
+          if pathlib.Path("CHANGELOG.md").exists():
+              text = pathlib.Path("CHANGELOG.md").read_text()
+              m = re.search(rf"(## \[{re.escape(ver)}\].*?)(?=\n## \[|\Z)", text, re.S)
+              if m:
+                  notes = m.group(1).strip()
+          if not notes:
+              notes = f"## Release v{ver}\n\nAutomated APK build for AudiophilePlayer v{ver}."
+          pathlib.Path("release_notes.md").write_text(notes + "\n")
+          PY
+
+      - name: Generate Release Signing Keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore release.jks \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -alias audiophile \
+            -storepass audiophile123 \
+            -keypass audiophile123 \
+            -dname "CN=AudiophilePlayer, OU=Audio, O=KngenProject, L=ID, ST=ID, C=ID"
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
 
-      - name: Build Debug APK
-        run: gradle --no-daemon assembleDebug
+      - name: Build Signed Release APK
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/release.jks
+          KEYSTORE_PASSWORD: audiophile123
+          KEY_ALIAS: audiophile
+          KEY_PASSWORD: audiophile123
+        run: gradle --no-daemon assembleRelease
 
-      - name: Upload APK
+      - name: Prepare Versioned APK Asset
+        run: |
+          mkdir -p dist
+          APK_SRC=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          cp "$APK_SRC" "dist/AudiophilePlayer-v${{ steps.meta.outputs.version }}.apk"
+          sha256sum "dist/AudiophilePlayer-v${{ steps.meta.outputs.version }}.apk" > "dist/AudiophilePlayer-v${{ steps.meta.outputs.version }}.apk.sha256"
+
+      - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AudiophilePlayer-debug
-          path: app/build/outputs/apk/debug/*.apk
+          name: AudiophilePlayer-v${{ steps.meta.outputs.version }}
+          path: dist/*
           if-no-files-found: error
           retention-days: 14
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: AudiophilePlayer ${{ steps.meta.outputs.tag }}
+          body_path: release_notes.md
+          draft: false
+          prerelease: false
+          make_latest: true
+          files: |
+            dist/AudiophilePlayer-v${{ steps.meta.outputs.version }}.apk
+            dist/AudiophilePlayer-v${{ steps.meta.outputs.version }}.apk.sha256
