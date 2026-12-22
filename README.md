@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.png" width="160" alt="AudiophilePlayer Logo"/></p>
+
 # AudiophilePlayer
 
 Pemutar musik Android ringan dengan fokus pada rute audio **USB DAC** langsung dan mode **Bit-Perfect** (Android 14+), dibangun menggunakan **Kotlin**, **Jetpack Compose**, dan **Android MediaCodec / AudioTrack**.
