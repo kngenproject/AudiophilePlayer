@@ -8,13 +8,15 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
-import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import com.audiophile.player.audio.engine.AudioEngine
 import com.audiophile.player.audio.exclusive.ExclusiveAudioManager
-import com.audiophile.player.audio.exclusive.ExclusiveResult
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToLong
 import kotlin.math.sqrt
 
 data class StreamTelemetry(
@@ -37,20 +39,35 @@ class PcmStreamPlayer(
     private val onStateChanged: (isPlaying: Boolean) -> Unit,
     private val onCompleted: () -> Unit
 ) {
-    private val audioManager = context.getSystemService(AudioManager::class.java)
-    private val exclusiveManager = ExclusiveAudioManager(audioManager)
-    private val engine = AudioEngine()
+    // Tiap lagu punya sesi dan AudioTrack sendiri agar tidak saling menimpa
+    private class Session(val uri: Uri) {
+        val running = AtomicBoolean(true)
+        val paused = AtomicBoolean(false)
+        val seekMs = AtomicLong(-1L)
+        val engine = AudioEngine()
+        var thread: Thread? = null
+    }
 
-    private var workerThread: Thread? = null
-    private val isRunning = AtomicBoolean(false)
-    private val isPaused = AtomicBoolean(false)
-    private val pendingSeekMs = AtomicLong(-1L)
+    private class Output(
+        val rate: Int,
+        val inChannels: Int,
+        val inEncoding: Int,
+        val outChannels: Int,
+        val outEncoding: Int,
+        val format: AudioFormat,
+        val bitPerfect: Boolean,
+        val telemetry: StreamTelemetry
+    )
+
+    private val audioManager = context.getSystemService(AudioManager::class.java)
+    private val exclusive = ExclusiveAudioManager(audioManager)
+    private val main = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var session: Session? = null
 
     @Volatile
     private var activeDevice: AudioDeviceInfo? = null
-
-    @Volatile
-    private var currentUri: Uri? = null
 
     @Volatile
     var durationMs: Long = 0L
@@ -61,348 +78,443 @@ class PcmStreamPlayer(
         private set
 
     fun setOutputDevice(device: AudioDeviceInfo?) {
-        activeDevice = device
-        engine.setPreferredDevice(device)
+        val old = activeDevice
+        if (old?.id == device?.id) return
+        val s = session
+        if (s == null || !s.running.get()) {
+            exclusive.disable(old)
+            activeDevice = device
+            return
+        }
+        // DAC berganti: buka ulang jalur. DAC dicabut: pause.
+        val pause = s.paused.get() || device == null
+        start(s.uri, device, positionMs, pause)
+        if (pause) onStateChanged(false)
     }
 
-    fun playUri(uri: Uri, device: AudioDeviceInfo?) {
-        stop()
-        currentUri = uri
-        activeDevice = device
-        isRunning.set(true)
-        isPaused.set(false)
-        pendingSeekMs.set(-1L)
+    val isActive: Boolean
+        get() = session?.running?.get() == true
 
-        workerThread = Thread({
-            decodeAndPlayLoop(uri)
-        }, "AudiophilePcmThread").apply {
+    fun playUri(uri: Uri, device: AudioDeviceInfo?, startMs: Long = 0L) {
+        start(uri, device, startMs, false)
+    }
+
+    fun togglePlayPause() {
+        val s = session ?: return
+        if (!s.running.get()) return
+        val pause = !s.paused.get()
+        s.paused.set(pause)
+        if (pause) s.engine.pause() else s.engine.play()
+        onStateChanged(!pause)
+    }
+
+    fun seekTo(ms: Long) {
+        session?.seekMs?.set(ms.coerceIn(0L, durationMs.coerceAtLeast(1L)))
+    }
+
+    fun stop() {
+        val s = session
+        session = null
+        if (s != null) {
+            s.running.set(false)
+            s.engine.pause()
+            s.thread?.interrupt()
+            try {
+                s.thread?.join(1000)
+            } catch (_: InterruptedException) {
+            }
+        }
+        exclusive.disable(activeDevice)
+    }
+
+    private fun start(uri: Uri, device: AudioDeviceInfo?, startMs: Long, paused: Boolean) {
+        stop()
+        activeDevice = device
+        positionMs = startMs
+        val s = Session(uri)
+        s.paused.set(paused)
+        if (startMs > 0L) s.seekMs.set(startMs)
+        session = s
+        s.thread = Thread({ decodeLoop(s) }, "AudiophilePcmThread").apply {
             priority = Thread.MAX_PRIORITY
             start()
         }
     }
 
-    fun togglePlayPause() {
-        if (!isRunning.get()) return
-        val nextPaused = !isPaused.get()
-        isPaused.set(nextPaused)
-        if (nextPaused) {
-            engine.pause()
-            onStateChanged(false)
-        } else {
-            engine.play()
-            onStateChanged(true)
-        }
+    private fun post(s: Session, block: () -> Unit) {
+        main.post { if (session === s) block() }
     }
 
-    fun seekTo(ms: Long) {
-        if (isRunning.get()) {
-            pendingSeekMs.set(ms.coerceIn(0L, durationMs.coerceAtLeast(1L)))
-        }
-    }
-
-    fun stop() {
-        isRunning.set(false)
-        isPaused.set(false)
-        workerThread?.interrupt()
-        try {
-            workerThread?.join(500)
-        } catch (_: Exception) {
-        }
-        workerThread = null
-        engine.release()
-        exclusiveManager.disable(activeDevice)
-        onStateChanged(false)
-    }
-
-    private fun decodeAndPlayLoop(uri: Uri) {
+    private fun decodeLoop(s: Session) {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
+        var completed = false
 
         try {
-            extractor.setDataSource(context, uri, null)
-            var audioTrackIndex = -1
-            var inputFormat: MediaFormat? = null
-
+            extractor.setDataSource(context, s.uri, null)
+            var index = -1
             for (i in 0 until extractor.trackCount) {
-                val fmt = extractor.getTrackFormat(i)
-                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME).orEmpty()
                 if (mime.startsWith("audio/")) {
-                    audioTrackIndex = i
-                    inputFormat = fmt
+                    index = i
                     break
                 }
             }
+            check(index >= 0) { "Tidak ada trek audio" }
+            val input = extractor.getTrackFormat(index)
+            extractor.selectTrack(index)
 
-            if (audioTrackIndex < 0 || inputFormat == null) {
-                isRunning.set(false)
-                onStateChanged(false)
-                return
-            }
-
-            extractor.selectTrack(audioTrackIndex)
-
-            val mime = inputFormat.getString(MediaFormat.KEY_MIME) ?: "audio/raw"
-            val sampleRate = if (inputFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-            } else 44100
-
-            val channelCount = if (inputFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-            } else 2
-
-            val durationUs = if (inputFormat.containsKey(MediaFormat.KEY_DURATION)) {
-                inputFormat.getLong(MediaFormat.KEY_DURATION)
+            val mime = input.getString(MediaFormat.KEY_MIME) ?: "audio/raw"
+            val sourceBits = sourceBitDepth(s.uri, input)
+            durationMs = if (input.containsKey(MediaFormat.KEY_DURATION)) {
+                input.getLong(MediaFormat.KEY_DURATION) / 1000L
             } else 0L
-            durationMs = durationUs / 1000L
-
-            val sourceBitrate = if (inputFormat.containsKey(MediaFormat.KEY_BIT_RATE)) {
-                inputFormat.getInteger(MediaFormat.KEY_BIT_RATE) / 1000
+            val bitrate = if (input.containsKey(MediaFormat.KEY_BIT_RATE)) {
+                input.getInteger(MediaFormat.KEY_BIT_RATE) / 1000
             } else 0
 
-            val sourceBitDepth = detectSourceBitDepth(inputFormat, mime, sourceBitrate, sampleRate, channelCount)
-            val desiredEncoding = encodingForBitDepth(sourceBitDepth)
+            codec = createDecoder(mime, input, sourceBits)
 
-            val dev = activeDevice
-            val exclResult: ExclusiveResult = exclusiveManager.configureForDevice(
-                device = dev,
-                targetRate = sampleRate,
-                targetEncoding = desiredEncoding
-            )
+            val info = MediaCodec.BufferInfo()
+            var output: Output? = null
+            var inputDone = false
+            var verified = false
+            var lastUi = 0L
 
-            codec = MediaCodec.createDecoderByType(mime)
-            codec.configure(inputFormat, null, null, 0)
-            codec.start()
-
-            var negotiatedEncoding = exclResult.negotiatedEncoding
-            var outputRate = exclResult.negotiatedRate
-            var engineReady = engine.initialize(
-                sampleRate = sampleRate,
-                encoding = AudioFormat.ENCODING_PCM_16BIT,
-                channelCount = channelCount,
-                preferredDevice = dev
-            )
-
-            if (!engineReady) {
-                isRunning.set(false)
-                onStateChanged(false)
-                return
-            }
-
-            engine.play()
-            onStateChanged(true)
-
-            onTelemetry(
-                StreamTelemetry(
-                    sourceSampleRate = sampleRate,
-                    sourceBitDepth = sourceBitDepth,
-                    sourceBitrateKbps = if (sourceBitrate > 0) sourceBitrate else (sampleRate * sourceBitDepth * channelCount) / 1000,
-                    outputSampleRate = outputRate,
-                    outputBitDepth = bitDepthFromEncoding(negotiatedEncoding),
-                    codecMime = mime.removePrefix("audio/").uppercase(),
-                    exclusiveStatus = exclResult.statusLabel,
-                    isBitPerfect = exclResult.isBitPerfect,
-                    isDirectUsb = exclResult.isDirectUsb
-                )
-            )
-
-            val bufferInfo = MediaCodec.BufferInfo()
-            var sawInputEOS = false
-            var sawOutputEOS = false
-            var activePcmEncoding = AudioFormat.ENCODING_PCM_16BIT
-            var activeChannels = channelCount
-            var activeSampleRate = sampleRate
-            var lastUiUpdate = 0L
-
-            while (isRunning.get() && !sawOutputEOS) {
-                val seekTarget = pendingSeekMs.getAndSet(-1L)
-                if (seekTarget >= 0L) {
-                    extractor.seekTo(seekTarget * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+            while (s.running.get()) {
+                val seek = s.seekMs.getAndSet(-1L)
+                if (seek >= 0L) {
+                    extractor.seekTo(seek * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                     codec.flush()
-                    engine.flush()
-                    if (!isPaused.get()) engine.play()
-                    sawInputEOS = false
-                    sawOutputEOS = false
-                    positionMs = seekTarget
+                    s.engine.flush()
+                    if (output != null && !s.paused.get()) s.engine.play()
+                    inputDone = false
+                    positionMs = seek
                 }
 
-                if (isPaused.get()) {
-                    try {
-                        Thread.sleep(25)
-                    } catch (_: InterruptedException) {
-                        break
-                    }
+                if (s.paused.get()) {
+                    Thread.sleep(25)
                     continue
                 }
 
-                if (!sawInputEOS) {
-                    val inIndex = codec.dequeueInputBuffer(10_000L)
-                    if (inIndex >= 0) {
-                        val inBuffer = codec.getInputBuffer(inIndex)
-                        if (inBuffer != null) {
-                            val sampleSize = extractor.readSampleData(inBuffer, 0)
-                            if (sampleSize < 0) {
-                                codec.queueInputBuffer(
-                                    inIndex, 0, 0, 0L,
-                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                if (!inputDone) {
+                    val i = codec.dequeueInputBuffer(10_000L)
+                    if (i >= 0) {
+                        val buffer = codec.getInputBuffer(i)!!
+                        val size = extractor.readSampleData(buffer, 0)
+                        if (size < 0) {
+                            codec.queueInputBuffer(i, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            codec.queueInputBuffer(i, 0, size, extractor.sampleTime, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+
+                val o = codec.dequeueOutputBuffer(info, 10_000L)
+                if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    // Jalur baru dibuka setelah format PCM asli diketahui
+                    val f = codec.outputFormat
+                    val rate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                    val channels = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                    val encoding = if (f.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                        f.getInteger(MediaFormat.KEY_PCM_ENCODING)
+                    } else AudioFormat.ENCODING_PCM_16BIT
+
+                    val old = output
+                    if (old == null || old.rate != rate || old.inChannels != channels ||
+                        old.inEncoding != encoding
+                    ) {
+                        if (old != null) s.engine.drain()
+                        val kbps = if (bitrate > 0) bitrate else rate * sourceBits * channels / 1000
+                        val next = openOutput(s, mime, rate, channels, encoding, sourceBits, kbps)
+                        output = next
+                        verified = false
+                        if (!s.paused.get()) s.engine.play()
+                        post(s) {
+                            onTelemetry(next.telemetry)
+                            onStateChanged(!s.paused.get())
+                        }
+                    }
+                } else if (o >= 0) {
+                    val out = output
+                    val buffer = codec.getOutputBuffer(o)
+                    if (out != null && buffer != null && info.size > 0) {
+                        buffer.position(info.offset)
+                        buffer.limit(info.offset + info.size)
+                        val samples = readSamples(buffer, out.inEncoding)
+                        val pcm = pack(samples, out.inChannels, out.outChannels, out.outEncoding)
+                        writeFully(s, pcm)
+
+                        // Verifikasi rute dan mixer benar-benar aktif
+                        val routed = s.engine.routedDevice
+                        if (!verified && out.bitPerfect && routed != null) {
+                            verified = true
+                            val dac = activeDevice
+                            if (dac == null || routed.id != dac.id ||
+                                !exclusive.isApplied(dac, out.format)
+                            ) {
+                                val failed = out.telemetry.copy(
+                                    isBitPerfect = false,
+                                    exclusiveStatus = "RUTE/MIXER TIDAK TERVERIFIKASI"
                                 )
-                                sawInputEOS = true
-                            } else {
-                                val pts = extractor.sampleTime
-                                codec.queueInputBuffer(inIndex, 0, sampleSize, pts, 0)
-                                extractor.advance()
+                                post(s) { onTelemetry(failed) }
                             }
                         }
-                    }
-                }
 
-                val outIndex = codec.dequeueOutputBuffer(bufferInfo, 10_000L)
-                when {
-                    outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val outFmt = codec.outputFormat
-                        activeSampleRate = if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                            outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                        } else sampleRate
-                        activeChannels = if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                            outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                        } else channelCount
-                        activePcmEncoding = if (outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
-                            outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
-                        } else AudioFormat.ENCODING_PCM_16BIT
-
-                        engine.initialize(
-                            sampleRate = activeSampleRate,
-                            encoding = activePcmEncoding,
-                            channelCount = activeChannels,
-                            preferredDevice = activeDevice
-                        )
-                        engine.play()
-
-                        onTelemetry(
-                            StreamTelemetry(
-                                sourceSampleRate = sampleRate,
-                                sourceBitDepth = sourceBitDepth,
-                                sourceBitrateKbps = if (sourceBitrate > 0) sourceBitrate else (sampleRate * sourceBitDepth * channelCount) / 1000,
-                                outputSampleRate = activeSampleRate,
-                                outputBitDepth = bitDepthFromEncoding(activePcmEncoding),
-                                codecMime = mime.removePrefix("audio/").uppercase(),
-                                exclusiveStatus = exclResult.statusLabel,
-                                isBitPerfect = exclResult.isBitPerfect && activeSampleRate == sampleRate,
-                                isDirectUsb = activeDevice != null
-                            )
-                        )
-                    }
-
-                    outIndex >= 0 -> {
-                        val outBuffer = codec.getOutputBuffer(outIndex)
-                        if (outBuffer != null && bufferInfo.size > 0) {
-                            outBuffer.position(bufferInfo.offset)
-                            outBuffer.limit(bufferInfo.offset + bufferInfo.size)
-                            val chunk = ByteArray(bufferInfo.size)
-                            outBuffer.get(chunk)
-
-                            engine.write(chunk, 0, chunk.size)
-
-                            positionMs = (bufferInfo.presentationTimeUs / 1000L).coerceAtLeast(0L)
-                            val now = System.currentTimeMillis()
-                            if (now - lastUiUpdate >= 80L) {
-                                lastUiUpdate = now
-                                val peak = calculateRmsPeak(chunk, activePcmEncoding)
-                                onProgress(positionMs, durationMs, peak)
-                            }
+                        positionMs = (info.presentationTimeUs / 1000L).coerceAtLeast(0L)
+                        val now = System.currentTimeMillis()
+                        if (now - lastUi >= 80L) {
+                            lastUi = now
+                            val position = positionMs
+                            val level = peak(samples)
+                            post(s) { onProgress(position, durationMs, level) }
                         }
-                        codec.releaseOutputBuffer(outIndex, false)
-                        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                            sawOutputEOS = true
-                        }
+                    }
+                    codec.releaseOutputBuffer(o, false)
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        s.engine.drain()
+                        completed = true
+                        break
                     }
                 }
             }
-
-            if (isRunning.get() && sawOutputEOS) {
-                isRunning.set(false)
+        } catch (_: InterruptedException) {
+        } catch (e: Exception) {
+            val message = "ERROR: ${e.message ?: e.javaClass.simpleName}"
+            post(s) {
+                onTelemetry(StreamTelemetry(exclusiveStatus = message))
                 onStateChanged(false)
-                onCompleted()
             }
-        } catch (_: Exception) {
-            isRunning.set(false)
-            onStateChanged(false)
         } finally {
             try {
                 codec?.stop()
-                codec?.release()
             } catch (_: Exception) {
             }
-            try {
-                extractor.release()
-            } catch (_: Exception) {
+            codec?.release()
+            extractor.release()
+            s.engine.release()
+            val finished = completed && s.running.getAndSet(false)
+            s.running.set(false)
+            if (finished) {
+                post(s) {
+                    exclusive.disable(activeDevice)
+                    onStateChanged(false)
+                    onCompleted()
+                }
             }
-            engine.release()
         }
     }
 
-    private fun detectSourceBitDepth(
-        format: MediaFormat,
+    private fun createDecoder(mime: String, input: MediaFormat, sourceBits: Int): MediaCodec {
+        // Tanpa permintaan ini FLAC 24-bit didecode menjadi 16-bit
+        val hiRes = sourceBits > 16 && mime != "audio/raw"
+        if (hiRes) {
+            input.setInteger(
+                MediaFormat.KEY_PCM_ENCODING,
+                if (sourceBits > 24) AudioFormat.ENCODING_PCM_32BIT else AudioFormat.ENCODING_PCM_FLOAT
+            )
+        }
+        val codec = MediaCodec.createDecoderByType(mime)
+        codec.configure(input, null, null, 0)
+        codec.start()
+        return codec
+    }
+
+    private fun openOutput(
+        s: Session,
         mime: String,
-        bitrateKbps: Int,
-        sampleRate: Int,
-        channels: Int
-    ): Int {
-        if (format.containsKey("bits-per-sample")) {
-            return format.getInteger("bits-per-sample")
+        rate: Int,
+        channels: Int,
+        encoding: Int,
+        sourceBits: Int,
+        kbps: Int
+    ): Output {
+        val device = activeDevice
+        val result = exclusive.configure(device, rate, sourceBits)
+        var format = result.format
+        var status = result.status
+
+        if (format != null && !s.engine.open(format, exclusive.attributes, device)) {
+            exclusive.disable(device)
+            format = null
+            status = "AUDIOTRACK BIT-PERFECT GAGAL DIBUKA"
         }
-        if (format.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
-            return bitDepthFromEncoding(format.getInteger(MediaFormat.KEY_PCM_ENCODING))
+
+        val perfectOpened = format != null
+        if (format == null) {
+            format = AudioFormat.Builder()
+                .setSampleRate(rate)
+                .setEncoding(
+                    if (sourceBits > 16) AudioFormat.ENCODING_PCM_FLOAT
+                    else AudioFormat.ENCODING_PCM_16BIT
+                )
+                .setChannelMask(
+                    if (channels == 1) AudioFormat.CHANNEL_OUT_MONO
+                    else AudioFormat.CHANNEL_OUT_STEREO
+                )
+                .build()
+            check(s.engine.open(format, exclusive.attributes, device)) {
+                "AudioTrack gagal: $rate Hz"
+            }
         }
-        if (mime.contains("flac") || mime.contains("raw") || mime.contains("alac")) {
-            val uncompressed16Kbps = (sampleRate * 16 * channels) / 1000
-            if (bitrateKbps > uncompressed16Kbps * 1.15) return 24
+
+        val decodedLossless = when (encoding) {
+            AudioFormat.ENCODING_PCM_16BIT -> sourceBits <= 16
+            AudioFormat.ENCODING_PCM_FLOAT,
+            AudioFormat.ENCODING_PCM_24BIT_PACKED -> sourceBits <= 24
+            AudioFormat.ENCODING_PCM_32BIT -> true
+            else -> false
         }
-        return 16
+        val bitPerfect = perfectOpened && decodedLossless && channels <= 2
+        if (perfectOpened && !decodedLossless) status = "DECODER MENURUNKAN BIT DEPTH"
+        if (channels > 2) status = "MULTICHANNEL: HANYA L/R"
+
+        return Output(
+            rate = rate,
+            inChannels = channels,
+            inEncoding = encoding,
+            outChannels = format.channelCount,
+            outEncoding = format.encoding,
+            format = format,
+            bitPerfect = bitPerfect,
+            telemetry = StreamTelemetry(
+                sourceSampleRate = rate,
+                sourceBitDepth = sourceBits,
+                sourceBitrateKbps = kbps,
+                outputSampleRate = format.sampleRate,
+                outputBitDepth = when (format.encoding) {
+                    AudioFormat.ENCODING_PCM_16BIT -> 16
+                    AudioFormat.ENCODING_PCM_24BIT_PACKED -> 24
+                    else -> 32
+                },
+                codecMime = mime.removePrefix("audio/").uppercase(),
+                exclusiveStatus = status,
+                isBitPerfect = bitPerfect,
+                isDirectUsb = device != null
+            )
+        )
     }
 
-    private fun encodingForBitDepth(bits: Int): Int {
-        return when {
-            bits >= 32 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> AudioFormat.ENCODING_PCM_32BIT
-            bits >= 24 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> AudioFormat.ENCODING_PCM_24BIT_PACKED
-            else -> AudioFormat.ENCODING_PCM_16BIT
+    private fun writeFully(s: Session, pcm: ByteArray) {
+        var offset = 0
+        while (offset < pcm.size && s.running.get() && s.seekMs.get() < 0L) {
+            if (s.paused.get()) {
+                Thread.sleep(25)
+                continue
+            }
+            val n = s.engine.write(pcm, offset, pcm.size - offset)
+            check(n >= 0 || !s.running.get()) { "AudioTrack write error $n" }
+            if (n > 0) offset += n else Thread.sleep(5)
         }
     }
 
-    private fun bitDepthFromEncoding(encoding: Int): Int {
-        return when {
-            encoding == AudioFormat.ENCODING_PCM_16BIT -> 16
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                encoding == AudioFormat.ENCODING_PCM_24BIT_PACKED -> 24
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                encoding == AudioFormat.ENCODING_PCM_32BIT -> 32
-            encoding == AudioFormat.ENCODING_PCM_FLOAT -> 32
-            else -> 16
+    // Semua format dijadikan integer 32-bit rata kiri, tanpa dither/volume
+    private fun readSamples(source: ByteBuffer, encoding: Int): IntArray {
+        val b = source.slice().order(ByteOrder.nativeOrder())
+        return when (encoding) {
+            AudioFormat.ENCODING_PCM_16BIT ->
+                IntArray(b.remaining() / 2) { b.short.toInt() shl 16 }
+            AudioFormat.ENCODING_PCM_24BIT_PACKED ->
+                IntArray(b.remaining() / 3) {
+                    val lo = b.get().toInt() and 0xFF
+                    val mid = b.get().toInt() and 0xFF
+                    val hi = b.get().toInt() and 0xFF
+                    (lo shl 8) or (mid shl 16) or (hi shl 24)
+                }
+            AudioFormat.ENCODING_PCM_32BIT ->
+                IntArray(b.remaining() / 4) { b.int }
+            AudioFormat.ENCODING_PCM_FLOAT ->
+                IntArray(b.remaining() / 4) {
+                    (b.float.toDouble() * 8388608.0).roundToLong()
+                        .coerceIn(-8388608L, 8388607L).toInt() shl 8
+                }
+            else -> error("Encoding PCM tidak didukung: $encoding")
         }
     }
 
-    private fun calculateRmsPeak(pcm: ByteArray, encoding: Int): Float {
-        if (pcm.size < 4) return 0f
-        var sumSq = 0.0
+    private fun pack(samples: IntArray, inCh: Int, outCh: Int, encoding: Int): ByteArray {
+        val frames = samples.size / inCh
+        val width = when (encoding) {
+            AudioFormat.ENCODING_PCM_16BIT -> 2
+            AudioFormat.ENCODING_PCM_24BIT_PACKED -> 3
+            else -> 4
+        }
+        val out = ByteBuffer.allocate(frames * outCh * width).order(ByteOrder.nativeOrder())
+        for (frame in 0 until frames) {
+            for (ch in 0 until outCh) {
+                val v = samples[frame * inCh + minOf(ch, inCh - 1)]
+                when (encoding) {
+                    AudioFormat.ENCODING_PCM_16BIT -> out.putShort((v shr 16).toShort())
+                    AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
+                        out.put((v shr 8).toByte())
+                        out.put((v shr 16).toByte())
+                        out.put((v shr 24).toByte())
+                    }
+                    AudioFormat.ENCODING_PCM_FLOAT -> out.putFloat(v / 2147483648f)
+                    else -> out.putInt(v)
+                }
+            }
+        }
+        return out.array()
+    }
+
+    private fun peak(samples: IntArray): Float {
+        var sum = 0.0
         var count = 0
-        if (encoding == AudioFormat.ENCODING_PCM_16BIT) {
-            var i = 0
-            while (i + 1 < pcm.size) {
-                val sample = ((pcm[i + 1].toInt() shl 8) or (pcm[i].toInt() and 0xFF)).toShort()
-                val norm = sample / 32768.0
-                sumSq += norm * norm
-                count++
-                i += 8
-            }
-        } else {
-            val buf = ByteBuffer.wrap(pcm)
-            while (buf.remaining() >= 4) {
-                val norm = buf.int.toDouble() / Int.MAX_VALUE.toDouble()
-                sumSq += norm * norm
-                count++
-                if (buf.remaining() >= 12) buf.position(buf.position() + 12)
-            }
+        var i = 0
+        while (i < samples.size) {
+            val v = samples[i] / 2147483648.0
+            sum += v * v
+            count++
+            i += 7
         }
         if (count == 0) return 0f
-        return (sqrt(sumSq / count) * 2.4).toFloat().coerceIn(0f, 1f)
+        return (sqrt(sum / count) * 2.4).toFloat().coerceIn(0f, 1f)
+    }
+
+    // Bit depth asli dibaca dari header FLAC/WAV, bukan ditebak dari bitrate
+    private fun sourceBitDepth(uri: Uri, format: MediaFormat): Int {
+        try {
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                val head = ByteArray(65536)
+                var size = 0
+                while (size < head.size) {
+                    val n = stream.read(head, size, head.size - size)
+                    if (n < 0) break
+                    size += n
+                }
+                fun u8(i: Int) = head[i].toInt() and 0xFF
+                fun u16(i: Int) = u8(i) or (u8(i + 1) shl 8)
+                fun tag(i: Int) = String(head, i, 4, Charsets.US_ASCII)
+
+                if (size >= 26 && tag(0) == "fLaC") {
+                    return (((u8(20) and 1) shl 4) or (u8(21) ushr 4)) + 1
+                }
+                if (size >= 44 && tag(0) == "RIFF" && tag(8) == "WAVE") {
+                    var p = 12
+                    while (p + 8 <= size) {
+                        val length = u16(p + 4) or (u16(p + 6) shl 16)
+                        if (tag(p) == "fmt " && p + 24 <= size) {
+                            val extensible = u16(p + 8) == 0xFFFE && p + 28 <= size
+                            return if (extensible) u16(p + 26) else u16(p + 22)
+                        }
+                        if (length < 0) break
+                        p += 8 + length + (length and 1)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        if (format.containsKey("bits-per-sample")) return format.getInteger("bits-per-sample")
+        if (format.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+            return when (format.getInteger(MediaFormat.KEY_PCM_ENCODING)) {
+                AudioFormat.ENCODING_PCM_24BIT_PACKED -> 24
+                AudioFormat.ENCODING_PCM_32BIT, AudioFormat.ENCODING_PCM_FLOAT -> 32
+                else -> 16
+            }
+        }
+        return 16
     }
 }

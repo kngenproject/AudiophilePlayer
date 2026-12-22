@@ -1,5 +1,7 @@
-1.1.0
+1.3.0
 --- CHANGELOG ---
+[1.3.0] - 2026-12-22: Kontrol notifikasi, cover art, shuffle/repeat, resume
+[1.2.0] - 2026-12-22: Perbaikan jalur bit-perfect
 [1.1.0] - 2026-12-22: Complete USB DAC playback engine, folder library scanner, Walkman-inspired UI, and automated GitHub Releases
 [1.0.2] - 2026-12-21: Auto build on 2026-12-21 13:51
 [1.0.1] - 2026-12-21: Auto build on 2026-12-21 13:49

@@ -8,87 +8,50 @@ import android.media.AudioMixerAttributes
 import android.os.Build
 
 data class ExclusiveResult(
-    val isBitPerfect: Boolean,
-    val isDirectUsb: Boolean,
-    val negotiatedRate: Int,
-    val negotiatedEncoding: Int,
-    val statusLabel: String
+    val format: AudioFormat?,
+    val status: String
 )
 
-class ExclusiveAudioManager(
-    private val manager: AudioManager
-) {
-    private val attributes = AudioAttributes.Builder()
+class ExclusiveAudioManager(private val manager: AudioManager) {
+
+    // Harus sama persis untuk preferred mixer dan AudioTrack
+    val attributes: AudioAttributes = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_MEDIA)
         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
         .build()
 
-    fun configureForDevice(
-        device: AudioDeviceInfo?,
-        targetRate: Int,
-        targetEncoding: Int
-    ): ExclusiveResult {
-        if (device == null) {
-            return ExclusiveResult(
-                isBitPerfect = false,
-                isDirectUsb = false,
-                negotiatedRate = targetRate,
-                negotiatedEncoding = targetEncoding,
-                statusLabel = "INTERNAL SPEAKER / SYSTEM MIXER"
-            )
+    fun configure(device: AudioDeviceInfo?, rate: Int, sourceBits: Int): ExclusiveResult {
+        if (device == null) return ExclusiveResult(null, "INTERNAL / SYSTEM MIXER")
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            return ExclusiveResult(null, "BUTUH ANDROID 14+ UNTUK BIT-PERFECT")
         }
-
-        val supportedRates = device.sampleRates.toList()
-        val chosenRate = when {
-            supportedRates.isEmpty() -> targetRate
-            supportedRates.contains(targetRate) -> targetRate
-            else -> supportedRates.minByOrNull { kotlin.math.abs(it - targetRate) } ?: targetRate
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val channelMask = AudioFormat.CHANNEL_OUT_STEREO
-            val available = try {
-                manager.getSupportedMixerAttributes(device)
-            } catch (_: Exception) {
-                emptyList()
-            }
-
-            val bitPerfectCandidates = available.filter {
+        return try {
+            val perfect = manager.getSupportedMixerAttributes(device).filter {
                 it.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT &&
-                    it.format.channelMask == channelMask
+                    it.format.channelCount == 2
             }
+            // Sample rate wajib sama, bit depth tidak boleh turun
+            val match = perfect
+                .filter { it.format.sampleRate == rate && bitsOf(it.format.encoding) >= sourceBits }
+                .minByOrNull { bitsOf(it.format.encoding) }
 
-            val exactMatch = bitPerfectCandidates.firstOrNull {
-                it.format.sampleRate == chosenRate && it.format.encoding == targetEncoding
-            } ?: bitPerfectCandidates.firstOrNull {
-                it.format.sampleRate == chosenRate
-            } ?: bitPerfectCandidates.firstOrNull()
-
-            if (exactMatch != null) {
-                val applied = try {
-                    manager.setPreferredMixerAttributes(attributes, device, exactMatch)
-                } catch (_: Exception) {
-                    false
-                }
-                if (applied) {
-                    return ExclusiveResult(
-                        isBitPerfect = true,
-                        isDirectUsb = true,
-                        negotiatedRate = exactMatch.format.sampleRate,
-                        negotiatedEncoding = exactMatch.format.encoding,
-                        statusLabel = "BIT-PERFECT USB EXCLUSIVE (ANDROID 14+)"
-                    )
-                }
+            when {
+                perfect.isEmpty() -> ExclusiveResult(null, "DAC/ROM TIDAK MENYEDIAKAN BIT-PERFECT")
+                match == null -> ExclusiveResult(null, "DAC TIDAK MENDUKUNG $rate Hz / $sourceBits-bit")
+                manager.setPreferredMixerAttributes(attributes, device, match) ->
+                    ExclusiveResult(match.format, "BIT-PERFECT USB")
+                else -> ExclusiveResult(null, "SISTEM MENOLAK MODE BIT-PERFECT")
             }
+        } catch (e: Exception) {
+            ExclusiveResult(null, "BIT-PERFECT GAGAL: ${e.javaClass.simpleName}")
         }
+    }
 
-        return ExclusiveResult(
-            isBitPerfect = false,
-            isDirectUsb = true,
-            negotiatedRate = chosenRate,
-            negotiatedEncoding = targetEncoding,
-            statusLabel = "DIRECT USB DAC ROUTE (OS MIXER)"
-        )
+    fun isApplied(device: AudioDeviceInfo, format: AudioFormat): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
+        val current = manager.getPreferredMixerAttributes(attributes, device) ?: return false
+        return current.mixerBehavior == AudioMixerAttributes.MIXER_BEHAVIOR_BIT_PERFECT &&
+            current.format == format
     }
 
     fun disable(device: AudioDeviceInfo?) {
@@ -98,5 +61,13 @@ class ExclusiveAudioManager(
             } catch (_: Exception) {
             }
         }
+    }
+
+    private fun bitsOf(encoding: Int): Int = when (encoding) {
+        AudioFormat.ENCODING_PCM_16BIT -> 16
+        AudioFormat.ENCODING_PCM_24BIT_PACKED -> 24
+        AudioFormat.ENCODING_PCM_FLOAT -> 24 // presisi integer efektif
+        AudioFormat.ENCODING_PCM_32BIT -> 32
+        else -> 0
     }
 }

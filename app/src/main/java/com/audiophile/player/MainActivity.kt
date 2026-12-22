@@ -32,6 +32,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -39,14 +40,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import com.audiophile.player.audio.decoder.PcmStreamPlayer
 import com.audiophile.player.audio.decoder.StreamTelemetry
 import com.audiophile.player.audio.usb.DacInfo
 import com.audiophile.player.audio.usb.UsbDacManager
 import com.audiophile.player.library.AudioTrackItem
 import com.audiophile.player.library.MusicFolder
 import com.audiophile.player.library.MusicLibrary
-import com.audiophile.player.service.AudioPlaybackService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -67,6 +66,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        PlayerController.init(this)
         dacManager = UsbDacManager(this)
         audioManager = getSystemService(AudioManager::class.java)
 
@@ -104,83 +104,20 @@ private fun AudiophileApp(
     var selectedFolder by remember { mutableStateOf<MusicFolder?>(null) }
     var isScanningLibrary by remember { mutableStateOf(false) }
 
-    var currentQueue by remember { mutableStateOf<List<AudioTrackItem>>(emptyList()) }
-    var currentIndex by remember { mutableIntStateOf(-1) }
-    var isPlaying by remember { mutableStateOf(false) }
-    var positionMs by remember { mutableLongStateOf(0L) }
-    var durationMs by remember { mutableLongStateOf(0L) }
-    var peakLevel by remember { mutableFloatStateOf(0f) }
-    var telemetry by remember { mutableStateOf(StreamTelemetry()) }
+    val currentQueue = PlayerController.queue
+    val isPlaying = PlayerController.isPlaying
+    val positionMs = PlayerController.positionMs
+    val durationMs = PlayerController.durationMs
+    val peakLevel = PlayerController.peakLevel
+    val telemetry = PlayerController.telemetry
+    val currentTrack = PlayerController.currentTrack
 
     val activeDac = remember(dacs, selectedDacId) {
         dacs.firstOrNull { it.id == selectedDacId } ?: dacs.firstOrNull()
     }
 
-    val currentTrack = remember(currentQueue, currentIndex) {
-        currentQueue.getOrNull(currentIndex)
-    }
-
-    lateinit var player: PcmStreamPlayer
-
-    fun playTrackAt(queue: List<AudioTrackItem>, index: Int) {
-        val track = queue.getOrNull(index) ?: return
-        currentQueue = queue
-        currentIndex = index
-        positionMs = 0L
-        durationMs = track.durationMs
-        player.playUri(track.uri, activeDac?.deviceInfo)
-        AudioPlaybackService.updateNotification(
-            context = context,
-            title = track.title,
-            subtitle = "${track.artist} • ${activeDac?.name ?: "Phone Output"}",
-            isPlaying = true
-        )
-    }
-
-    player = remember {
-        PcmStreamPlayer(
-            context = context,
-            onProgress = { pos, dur, peak ->
-                positionMs = pos
-                if (dur > 0) durationMs = dur
-                peakLevel = peak
-            },
-            onTelemetry = { info ->
-                telemetry = info
-            },
-            onStateChanged = { playing ->
-                isPlaying = playing
-                val tr = currentQueue.getOrNull(currentIndex)
-                if (tr != null) {
-                    AudioPlaybackService.updateNotification(
-                        context = context,
-                        title = tr.title,
-                        subtitle = "${tr.artist} • ${telemetry.outputSampleRate / 1000.0}kHz/${telemetry.outputBitDepth}bit",
-                        isPlaying = playing
-                    )
-                }
-            },
-            onCompleted = {
-                val nextIdx = currentIndex + 1
-                if (nextIdx < currentQueue.size) {
-                    playTrackAt(currentQueue, nextIdx)
-                } else {
-                    isPlaying = false
-                    peakLevel = 0f
-                }
-            }
-        )
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            player.stop()
-            AudioPlaybackService.stopService(context)
-        }
-    }
-
     LaunchedEffect(activeDac) {
-        player.setOutputDevice(activeDac?.deviceInfo)
+        PlayerController.setOutput(activeDac?.deviceInfo)
     }
 
     fun loadMusicLibrary() {
@@ -190,6 +127,7 @@ private fun AudiophileApp(
                 MusicLibrary.scanLibrary(context)
             }
             folders = scanned
+            PlayerController.restore(scanned.firstOrNull()?.tracks.orEmpty())
             isScanningLibrary = false
         }
     }
@@ -454,7 +392,7 @@ private fun AudiophileApp(
                                         isPlaying = isCurrent && isPlaying,
                                         onClick = {
                                             val idx = activeFolder.tracks.indexOf(track)
-                                            playTrackAt(activeFolder.tracks, idx)
+                                            PlayerController.play(activeFolder.tracks, idx)
                                         }
                                     )
                                 }
@@ -473,27 +411,16 @@ private fun AudiophileApp(
                     durationMs = durationMs,
                     peakLevel = peakLevel,
                     telemetry = telemetry,
-                    onSeek = { player.seekTo(it) },
-                    onPrev = {
-                        if (currentQueue.isNotEmpty()) {
-                            val prev = if (currentIndex - 1 < 0) currentQueue.lastIndex else currentIndex - 1
-                            playTrackAt(currentQueue, prev)
-                        }
-                    },
+                    onSeek = { PlayerController.seekTo(it) },
+                    onPrev = { PlayerController.previous() },
                     onPlayPause = {
                         if (currentTrack != null) {
-                            player.togglePlayPause()
+                            PlayerController.toggle()
                         } else {
-                            val defaultQueue = folders.firstOrNull()?.tracks.orEmpty()
-                            if (defaultQueue.isNotEmpty()) playTrackAt(defaultQueue, 0)
+                            PlayerController.play(folders.firstOrNull()?.tracks.orEmpty(), 0)
                         }
                     },
-                    onNext = {
-                        if (currentQueue.isNotEmpty()) {
-                            val next = (currentIndex + 1) % currentQueue.size
-                            playTrackAt(currentQueue, next)
-                        }
-                    }
+                    onNext = { PlayerController.next() }
                 )
             }
         }
@@ -566,7 +493,7 @@ private fun DacStatusBanner(
 
             if (activeDac != null) {
                 Text(
-                    text = "HW: ${activeDac.formattedEncodings()} • Rates: ${activeDac.formattedRates()}",
+                    text = "HW: ${activeDac.formattedEncodings()} • Rates: ${activeDac.formattedRates()}\n${telemetry.exclusiveStatus}",
                     color = WalkmanMuted,
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace
@@ -793,21 +720,36 @@ private fun NowPlayingConsole(
 
             Spacer(Modifier.height(10.dp))
 
-            Text(
-                text = track?.title ?: "Pilih lagu untuk mulai memutar",
-                color = Color.White,
-                fontWeight = FontWeight.Bold,
-                fontSize = 16.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = track?.let { "${it.artist} — ${it.album}" } ?: "USB DAC Ready",
-                color = WalkmanMuted,
-                fontSize = 12.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                PlayerController.cover?.let { art ->
+                    androidx.compose.foundation.Image(
+                        bitmap = art.asImageBitmap(),
+                        contentDescription = "Cover",
+                        contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                        modifier = Modifier
+                            .size(56.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                    )
+                    Spacer(Modifier.width(12.dp))
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = track?.title ?: "Pilih lagu untuk mulai memutar",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = track?.let { "${it.artist} — ${it.album}" } ?: "USB DAC Ready",
+                        color = WalkmanMuted,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
 
             Spacer(Modifier.height(6.dp))
 
@@ -851,6 +793,14 @@ private fun NowPlayingConsole(
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                IconButton(onClick = { PlayerController.toggleShuffle() }) {
+                    Icon(
+                        Icons.Rounded.Shuffle,
+                        contentDescription = "Shuffle",
+                        tint = if (PlayerController.shuffle) WalkmanEmerald else WalkmanMuted
+                    )
+                }
+
                 IconButton(onClick = onPrev, modifier = Modifier.size(48.dp)) {
                     Icon(
                         Icons.Rounded.SkipPrevious,
@@ -886,6 +836,13 @@ private fun NowPlayingConsole(
                         contentDescription = "Next",
                         tint = Color.White,
                         modifier = Modifier.size(30.dp)
+                    )
+                }
+                IconButton(onClick = { PlayerController.cycleRepeat() }) {
+                    Icon(
+                        if (PlayerController.repeatMode == 2) Icons.Rounded.RepeatOne else Icons.Rounded.Repeat,
+                        contentDescription = "Repeat",
+                        tint = if (PlayerController.repeatMode != 0) WalkmanEmerald else WalkmanMuted
                     )
                 }
             }

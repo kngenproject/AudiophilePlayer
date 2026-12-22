@@ -7,74 +7,55 @@ import android.media.AudioTrack
 
 class AudioEngine {
 
+    @Volatile
     private var track: AudioTrack? = null
-    private var currentSampleRate: Int = 44100
-    private var currentEncoding: Int = AudioFormat.ENCODING_PCM_16BIT
+    private var frameBytes = 4
+    private var bufferMs = 0L
+    private var bytesWritten = 0L
 
-    fun initialize(
-        sampleRate: Int = 44100,
-        encoding: Int = AudioFormat.ENCODING_PCM_16BIT,
-        channelCount: Int = 2,
-        preferredDevice: AudioDeviceInfo? = null
-    ): Boolean {
+    val routedDevice: AudioDeviceInfo?
+        get() = try { track?.routedDevice } catch (_: Exception) { null }
+
+    fun open(format: AudioFormat, attributes: AudioAttributes, device: AudioDeviceInfo?): Boolean {
         release()
+        return try {
+            val sampleBytes = when (format.encoding) {
+                AudioFormat.ENCODING_PCM_16BIT -> 2
+                AudioFormat.ENCODING_PCM_24BIT_PACKED -> 3
+                else -> 4
+            }
+            frameBytes = sampleBytes * format.channelCount
+            val mask = if (format.channelCount == 1) {
+                AudioFormat.CHANNEL_OUT_MONO
+            } else {
+                AudioFormat.CHANNEL_OUT_STEREO
+            }
+            val min = AudioTrack.getMinBufferSize(format.sampleRate, mask, format.encoding)
+            val quarterSecond = format.sampleRate * frameBytes / 4
+            val size = maxOf(min * 4, quarterSecond) / frameBytes * frameBytes
+            bufferMs = size * 1000L / (format.sampleRate * frameBytes)
 
-        val channelMask = if (channelCount <= 1) {
-            AudioFormat.CHANNEL_OUT_MONO
-        } else {
-            AudioFormat.CHANNEL_OUT_STEREO
+            val created = AudioTrack.Builder()
+                .setAudioAttributes(attributes)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(size)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+            if (device != null) created.preferredDevice = device
+            track = created
+            bytesWritten = 0L
+            created.state == AudioTrack.STATE_INITIALIZED
+        } catch (_: Exception) {
+            false
         }
-
-        val format = AudioFormat.Builder()
-            .setSampleRate(sampleRate)
-            .setEncoding(encoding)
-            .setChannelMask(channelMask)
-            .build()
-
-        val attributes = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-            .build()
-
-        val minBuffer = AudioTrack.getMinBufferSize(
-            sampleRate,
-            channelMask,
-            encoding
-        )
-
-        if (minBuffer <= 0) return false
-
-        val audioTrack = AudioTrack.Builder()
-            .setAudioAttributes(attributes)
-            .setAudioFormat(format)
-            .setBufferSizeInBytes(minBuffer * 4)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
-
-        if (preferredDevice != null) {
-            audioTrack.preferredDevice = preferredDevice
-        }
-
-        track = audioTrack
-        currentSampleRate = sampleRate
-        currentEncoding = encoding
-        return audioTrack.state == AudioTrack.STATE_INITIALIZED
-    }
-
-    fun setPreferredDevice(device: AudioDeviceInfo?) {
-        track?.preferredDevice = device
     }
 
     fun play() {
-        if (track?.state == AudioTrack.STATE_INITIALIZED) {
-            track?.play()
-        }
+        try { track?.play() } catch (_: Exception) {}
     }
 
     fun pause() {
-        if (track?.playState == AudioTrack.PLAYSTATE_PLAYING) {
-            track?.pause()
-        }
+        try { track?.pause() } catch (_: Exception) {}
     }
 
     fun flush() {
@@ -83,20 +64,27 @@ class AudioEngine {
             track?.flush()
         } catch (_: Exception) {
         }
+        bytesWritten = 0L
     }
 
     fun write(pcm: ByteArray, offset: Int, size: Int): Int {
         val t = track ?: return -1
-        if (t.state != AudioTrack.STATE_INITIALIZED) return -1
-        return t.write(pcm, offset, size, AudioTrack.WRITE_BLOCKING)
+        val n = t.write(pcm, offset, size, AudioTrack.WRITE_BLOCKING)
+        if (n > 0) bytesWritten += n
+        return n
     }
 
-    fun stop() {
+    // Tunggu sisa buffer habis supaya akhir lagu tidak terpotong
+    fun drain() {
+        val t = track ?: return
         try {
-            if (track?.playState == AudioTrack.PLAYSTATE_PLAYING ||
-                track?.playState == AudioTrack.PLAYSTATE_PAUSED
+            t.stop()
+            val frames = bytesWritten / frameBytes
+            val deadline = System.currentTimeMillis() + bufferMs + 500
+            while ((t.playbackHeadPosition.toLong() and 0xFFFFFFFFL) < frames &&
+                System.currentTimeMillis() < deadline
             ) {
-                track?.stop()
+                Thread.sleep(10)
             }
         } catch (_: Exception) {
         }
@@ -104,7 +92,8 @@ class AudioEngine {
 
     fun release() {
         try {
-            stop()
+            track?.pause()
+            track?.flush()
             track?.release()
         } catch (_: Exception) {
         } finally {

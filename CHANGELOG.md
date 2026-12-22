@@ -2,6 +2,25 @@
 
 Semua perubahan penting pada proyek **AudiophilePlayer** dicatat dalam file ini.
 
+## [1.3.0] - 2026-12-22
+### Added
+- Kontrol notifikasi dan lock screen (MediaSession), cover art, shuffle, repeat.
+- Lagu dan posisi terakhir diingat. Wake lock dan audio focus.
+
+### Fixed
+- Musik berhenti saat Activity dibuat ulang (misalnya layar diputar).
+
+## [1.2.0] - 2026-12-22
+### Changed
+- Jalur bit-perfect: sample rate wajib sama, bit depth tidak diturunkan, format AudioTrack mengikuti mixer.
+- FLAC hi-res didecode dalam float, dikemas ke 16/24/32-bit DAC.
+- Status BIT-PERFECT diverifikasi dari rute dan mixer aktif.
+
+### Fixed
+- AudioTrack selalu dibuka 16-bit di awal.
+- Auto-next dapat melepas AudioTrack lagu baru dan memakai DAC lama.
+- Akhir lagu terpotong.
+
 ## [1.1.0] - 2026-12-22
 ### Added
 - **PCM Stream Decoder & AudioEngine (`PcmStreamPlayer.kt` & `AudioEngine.kt`):** Mendukung pemutaran langsung FLAC, WAV, MP3, AAC, dan OGG melalui `MediaExtractor` + `MediaCodec` ke `AudioTrack` (`MODE_STREAM`).
